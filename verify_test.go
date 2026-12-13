@@ -442,10 +442,11 @@ func TestACachedKeyVerifiesWhileAFetchHangs(t *testing.T) {
 func TestAThrottledLookupKeepsTheRefreshError(t *testing.T) {
 	known := newSigner(t, "k1")
 	var mu sync.Mutex
-	down := false
+	down, fetches, clock := false, 0, now
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		fetches++
 		if down {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
@@ -455,27 +456,33 @@ func TestAThrottledLookupKeepsTheRefreshError(t *testing.T) {
 	}))
 	defer srv.Close()
 	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
-	ks.MinRefresh = time.Second
+	idtoken.SetClock(ks, func() time.Time { mu.Lock(); defer mu.Unlock(); return clock })
+	set := func(issuerDown bool, advance time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		down, clock = issuerDown, clock.Add(advance)
+	}
+	lookup := func(caller string, want error, wantFetches int) {
+		t.Helper()
+		_, err := ks.PublicKey(t.Context(), "k2")
+		if !errors.Is(err, want) || (want == idtoken.ErrUnknownKey && errors.Is(err, idtoken.ErrKeySet)) {
+			t.Fatalf("%s: %v, want %v", caller, err, want)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if fetches != wantFetches {
+			t.Fatalf("%s: fetched %d times, want %d", caller, fetches, wantFetches)
+		}
+	}
 	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
 		t.Fatal(err)
 	}
 
-	mu.Lock()
-	down = true
-	mu.Unlock()
-	for _, caller := range []string{"the refetching caller", "a throttled caller"} {
-		if _, err := ks.PublicKey(t.Context(), "k2"); !errors.Is(err, idtoken.ErrKeySet) {
-			t.Fatalf("%s during the outage: %v, want ErrKeySet", caller, err)
-		}
-	}
+	set(true, 0)
+	lookup("the refetching caller during the outage", idtoken.ErrKeySet, 2)
+	lookup("a throttled caller during the outage", idtoken.ErrKeySet, 2)
 
-	mu.Lock()
-	down = false
-	mu.Unlock()
-	time.Sleep(ks.MinRefresh)
-	for _, caller := range []string{"the refetching caller", "a throttled caller"} {
-		if _, err := ks.PublicKey(t.Context(), "k2"); !errors.Is(err, idtoken.ErrUnknownKey) || errors.Is(err, idtoken.ErrKeySet) {
-			t.Fatalf("%s after the issuer is back: %v, want ErrUnknownKey", caller, err)
-		}
-	}
+	set(false, 10*time.Second)
+	lookup("the refetching caller after the issuer is back", idtoken.ErrUnknownKey, 3)
+	lookup("a throttled caller after the issuer is back", idtoken.ErrUnknownKey, 3)
 }
