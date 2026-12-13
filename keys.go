@@ -109,21 +109,30 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 	if fresh && have {
 		return k, nil
 	}
-	if !fresh {
-		if err := r.refresh(ctx); err != nil {
-			if k, ok := r.stale(kid); ok {
-				return k, nil
-			}
+	if fresh {
+		if err := r.refetchForMiss(ctx, kid); err != nil {
 			return nil, err
 		}
-		if k, err := r.lookup(kid); err == nil {
+		if k, stillFresh, err := r.lookup(kid); stillFresh {
+			return k, err
+		}
+	}
+	return r.refreshExpired(ctx, kid)
+}
+
+func (r *RemoteKeySet) refreshExpired(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+	if err := r.refresh(ctx); err != nil {
+		if k, ok := r.stale(kid); ok {
 			return k, nil
 		}
-		r.awaitFetch()
-	} else if err := r.refetchForMiss(ctx, kid); err != nil {
 		return nil, err
 	}
-	return r.lookup(kid)
+	if k, _, err := r.lookup(kid); err == nil {
+		return k, nil
+	}
+	r.awaitFetch()
+	k, _, err := r.lookup(kid)
+	return k, err
 }
 
 func (r *RemoteKeySet) awaitFetch() {
@@ -131,16 +140,17 @@ func (r *RemoteKeySet) awaitFetch() {
 	defer r.fetching.Unlock()
 }
 
-func (r *RemoteKeySet) lookup(kid string) (ed25519.PublicKey, error) {
+func (r *RemoteKeySet) lookup(kid string) (k ed25519.PublicKey, fresh bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	fresh = !r.expiredAt(r.now())
 	if k, ok := r.keys[kid]; ok {
-		return k, nil
+		return k, fresh, nil
 	}
 	if r.lastErr != nil {
-		return nil, r.lastErr
+		return nil, fresh, r.lastErr
 	}
-	return nil, fmt.Errorf("%w %q", ErrUnknownKey, kid)
+	return nil, fresh, fmt.Errorf("%w %q", ErrUnknownKey, kid)
 }
 
 // cached is kid's key from the cache, and whether the cache is fresh.
