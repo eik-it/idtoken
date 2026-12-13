@@ -52,7 +52,8 @@ func StaticKeys(set JWKS) (KeySet, error) {
 // FetchTimeout, a Verify whose kid is in a fresh cache never waits for a
 // fetch, and after a failed fetch no other is tried for MinRefresh. While a
 // refresh fails, the keys last fetched still answer for StaleFor past their
-// expiry. Every fetch failure wraps ErrKeySet.
+// expiry. Every fetch failure wraps ErrKeySet, and an unknown kid answers the
+// last fetch failure, not ErrUnknownKey, until a fetch succeeds.
 type RemoteKeySet struct {
 	url    string
 	client *http.Client
@@ -133,7 +134,16 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 	if k, have, _ = r.cached(kid); have {
 		return k, nil
 	}
+	if err := r.refreshError(); err != nil {
+		return nil, err
+	}
 	return nil, fmt.Errorf("%w %q", ErrUnknownKey, kid)
+}
+
+func (r *RemoteKeySet) refreshError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastErr
 }
 
 // awaitFetch returns once no fetch is in flight.

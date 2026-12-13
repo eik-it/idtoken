@@ -438,3 +438,44 @@ func TestACachedKeyVerifiesWhileAFetchHangs(t *testing.T) {
 	default:
 	}
 }
+
+func TestAThrottledLookupKeepsTheRefreshError(t *testing.T) {
+	known := newSigner(t, "k1")
+	var mu sync.Mutex
+	down := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if down {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=600")
+		_ = json.NewEncoder(w).Encode(known.jwks())
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	ks.MinRefresh = time.Second
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	down = true
+	mu.Unlock()
+	for _, caller := range []string{"the refetching caller", "a throttled caller"} {
+		if _, err := ks.PublicKey(t.Context(), "k2"); !errors.Is(err, idtoken.ErrKeySet) {
+			t.Fatalf("%s during the outage: %v, want ErrKeySet", caller, err)
+		}
+	}
+
+	mu.Lock()
+	down = false
+	mu.Unlock()
+	time.Sleep(ks.MinRefresh)
+	for _, caller := range []string{"the refetching caller", "a throttled caller"} {
+		if _, err := ks.PublicKey(t.Context(), "k2"); !errors.Is(err, idtoken.ErrUnknownKey) || errors.Is(err, idtoken.ErrKeySet) {
+			t.Fatalf("%s after the issuer is back: %v, want ErrUnknownKey", caller, err)
+		}
+	}
+}
