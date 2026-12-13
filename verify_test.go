@@ -438,3 +438,200 @@ func TestACachedKeyVerifiesWhileAFetchHangs(t *testing.T) {
 	default:
 	}
 }
+
+func TestAThrottledLookupKeepsTheRefreshError(t *testing.T) {
+	known := newSigner(t, "k1")
+	var mu sync.Mutex
+	down, fetches, clock := false, 0, now
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetches++
+		if down {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=600")
+		_ = json.NewEncoder(w).Encode(known.jwks())
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(ks, func() time.Time { mu.Lock(); defer mu.Unlock(); return clock })
+	set := func(issuerDown bool, advance time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		down, clock = issuerDown, clock.Add(advance)
+	}
+	lookup := func(caller string, want error, wantFetches int) {
+		t.Helper()
+		_, err := ks.PublicKey(t.Context(), "k2")
+		if !errors.Is(err, want) || (want == idtoken.ErrUnknownKey && errors.Is(err, idtoken.ErrKeySet)) {
+			t.Fatalf("%s: %v, want %v", caller, err, want)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if fetches != wantFetches {
+			t.Fatalf("%s: fetched %d times, want %d", caller, fetches, wantFetches)
+		}
+	}
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+
+	set(true, 0)
+	lookup("the refetching caller during the outage", idtoken.ErrKeySet, 2)
+	lookup("a throttled caller during the outage", idtoken.ErrKeySet, 2)
+
+	set(false, 10*time.Second)
+	lookup("the refetching caller after the issuer is back", idtoken.ErrUnknownKey, 3)
+	lookup("a throttled caller after the issuer is back", idtoken.ErrUnknownKey, 3)
+}
+
+func TestAQueuedLookupUsesTheKeyTheSlowRefetchInstalled(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches, clock := 0, now
+	var queuedLookedUp chan struct{}
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fetches++
+		n := fetches
+		mu.Unlock()
+		switch n {
+		case 1:
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(old.jwks())
+		case 2:
+			close(inFlight)
+			<-release
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(idtoken.JWKS{Keys: append(old.jwks().Keys, rotated.jwks().Keys...)})
+		default:
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(ks, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if queuedLookedUp != nil {
+			close(queuedLookedUp)
+			queuedLookedUp = nil
+		}
+		return clock
+	})
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+
+	refetching := make(chan error, 1)
+	go func() { _, err := ks.PublicKey(t.Context(), "k2"); refetching <- err }()
+	<-inFlight
+	seen := make(chan struct{})
+	mu.Lock()
+	queuedLookedUp = seen
+	mu.Unlock()
+	queued := make(chan error, 1)
+	go func() { _, err := ks.PublicKey(t.Context(), "k2"); queued <- err }()
+	<-seen
+	mu.Lock()
+	clock = clock.Add(time.Minute)
+	mu.Unlock()
+	close(release)
+
+	if err := <-refetching; err != nil {
+		t.Fatalf("the refetching caller: %v", err)
+	}
+	if err := <-queued; err != nil {
+		t.Fatalf("the queued caller: %v, want the rotated key", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 2 {
+		t.Fatalf("fetched %d times, want 2 (initial, then one refetch for k2)", fetches)
+	}
+}
+
+func TestARefetchAnswersFromItsOwnResult(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetches++
+		switch fetches {
+		case 1:
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(old.jwks())
+		case 2:
+			w.Header().Set("Cache-Control", "max-age=0")
+			_ = json.NewEncoder(w).Encode(rotated.jwks())
+		default:
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	ks.StaleFor = -1
+	idtoken.SetClock(ks, func() time.Time { return now })
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := ks.PublicKey(t.Context(), "k2"); err != nil || !k.Equal(rotated.pub) {
+		t.Fatalf("a refetch that found the rotated key, with max-age=0: %v, want the rotated key", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 2 {
+		t.Fatalf("fetched %d times, want 2", fetches)
+	}
+}
+
+func TestAThrottledMissStillRefreshesACacheThatExpiredWhileItWaited(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches, clock := 0, now
+	var next []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetches++
+		w.Header().Set("Cache-Control", "max-age=1")
+		if fetches <= 2 {
+			_ = json.NewEncoder(w).Encode(old.jwks())
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rotated.jwks())
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(ks, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(next) > 0 {
+			clock, next = next[0], next[1:]
+		}
+		return clock
+	})
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.PublicKey(t.Context(), "k3"); !errors.Is(err, idtoken.ErrUnknownKey) {
+		t.Fatalf("a miss that claims the refetch: %v, want ErrUnknownKey", err)
+	}
+
+	mu.Lock()
+	next = []time.Time{now.Add(time.Second - time.Nanosecond), now.Add(time.Second)}
+	mu.Unlock()
+	if k, err := ks.PublicKey(t.Context(), "k2"); err != nil || !k.Equal(rotated.pub) {
+		t.Fatalf("a throttled miss that reached the fetch lock after expiry: %v, want the rotated key", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 3 {
+		t.Fatalf("fetched %d times, want 3", fetches)
+	}
+}
