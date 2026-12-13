@@ -486,3 +486,70 @@ func TestAThrottledLookupKeepsTheRefreshError(t *testing.T) {
 	lookup("the refetching caller after the issuer is back", idtoken.ErrUnknownKey, 3)
 	lookup("a throttled caller after the issuer is back", idtoken.ErrUnknownKey, 3)
 }
+
+func TestAQueuedLookupUsesTheKeyTheSlowRefetchInstalled(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches, clock := 0, now
+	var queuedLookedUp chan struct{}
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fetches++
+		n := fetches
+		mu.Unlock()
+		switch n {
+		case 1:
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(old.jwks())
+		case 2:
+			close(inFlight)
+			<-release
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(idtoken.JWKS{Keys: append(old.jwks().Keys, rotated.jwks().Keys...)})
+		default:
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(ks, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if queuedLookedUp != nil {
+			close(queuedLookedUp)
+			queuedLookedUp = nil
+		}
+		return clock
+	})
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+
+	refetching := make(chan error, 1)
+	go func() { _, err := ks.PublicKey(t.Context(), "k2"); refetching <- err }()
+	<-inFlight
+	seen := make(chan struct{})
+	mu.Lock()
+	queuedLookedUp = seen
+	mu.Unlock()
+	queued := make(chan error, 1)
+	go func() { _, err := ks.PublicKey(t.Context(), "k2"); queued <- err }()
+	<-seen
+	mu.Lock()
+	clock = clock.Add(time.Minute)
+	mu.Unlock()
+	close(release)
+
+	if err := <-refetching; err != nil {
+		t.Fatalf("the refetching caller: %v", err)
+	}
+	if err := <-queued; err != nil {
+		t.Fatalf("the queued caller: %v, want the rotated key", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 2 {
+		t.Fatalf("fetched %d times, want 2 (initial, then one refetch for k2)", fetches)
+	}
+}

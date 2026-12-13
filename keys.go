@@ -116,10 +116,19 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 			}
 			return nil, err
 		}
-	} else if err := r.refetchForMiss(ctx); err != nil {
+		if k, err := r.lookup(kid); err == nil {
+			return k, nil
+		}
+		r.awaitFetch()
+	} else if err := r.refetchForMiss(ctx, kid); err != nil {
 		return nil, err
 	}
 	return r.lookup(kid)
+}
+
+func (r *RemoteKeySet) awaitFetch() {
+	r.fetching.Lock()
+	defer r.fetching.Unlock()
 }
 
 func (r *RemoteKeySet) lookup(kid string) (ed25519.PublicKey, error) {
@@ -160,8 +169,11 @@ func (r *RemoteKeySet) refresh(ctx context.Context) error {
 	return r.fetchOnceDue(ctx, r.expiredAt)
 }
 
-func (r *RemoteKeySet) refetchForMiss(ctx context.Context) error {
-	return r.fetchOnceDue(ctx, r.claimMissAt)
+func (r *RemoteKeySet) refetchForMiss(ctx context.Context, kid string) error {
+	return r.fetchOnceDue(ctx, func(now time.Time) bool {
+		_, have := r.keys[kid]
+		return !have && r.claimMissAt(now)
+	})
 }
 
 func (r *RemoteKeySet) expiredAt(now time.Time) bool {
