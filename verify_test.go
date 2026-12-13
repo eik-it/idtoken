@@ -580,12 +580,58 @@ func TestARefetchAnswersFromItsOwnResult(t *testing.T) {
 	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ks.PublicKey(t.Context(), "k2"); err != nil {
-		t.Fatalf("a refetch that found the rotated key, with max-age=0: %v", err)
+	if k, err := ks.PublicKey(t.Context(), "k2"); err != nil || !k.Equal(rotated.pub) {
+		t.Fatalf("a refetch that found the rotated key, with max-age=0: %v, want the rotated key", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if fetches != 2 {
 		t.Fatalf("fetched %d times, want 2", fetches)
+	}
+}
+
+func TestAThrottledMissStillRefreshesACacheThatExpiredWhileItWaited(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches, clock := 0, now
+	var next []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetches++
+		w.Header().Set("Cache-Control", "max-age=1")
+		if fetches <= 2 {
+			_ = json.NewEncoder(w).Encode(old.jwks())
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rotated.jwks())
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(ks, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(next) > 0 {
+			clock, next = next[0], next[1:]
+		}
+		return clock
+	})
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.PublicKey(t.Context(), "k3"); !errors.Is(err, idtoken.ErrUnknownKey) {
+		t.Fatalf("a miss that claims the refetch: %v, want ErrUnknownKey", err)
+	}
+
+	mu.Lock()
+	next = []time.Time{now.Add(time.Second - time.Nanosecond), now.Add(time.Second)}
+	mu.Unlock()
+	if k, err := ks.PublicKey(t.Context(), "k2"); err != nil || !k.Equal(rotated.pub) {
+		t.Fatalf("a throttled miss that reached the fetch lock after expiry: %v, want the rotated key", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 3 {
+		t.Fatalf("fetched %d times, want 3", fetches)
 	}
 }

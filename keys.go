@@ -126,7 +126,11 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 		}
 		return nil, err
 	}
-	if k, ok := keys[kid]; fetched && ok {
+	if fetched {
+		if k, ok := keys[kid]; ok {
+			return k, nil
+		}
+	} else if k, err := r.answerFromCache(kid); err == nil {
 		return k, nil
 	}
 	r.awaitFetch()
@@ -185,7 +189,7 @@ func (r *RemoteKeySet) refresh(ctx context.Context) (staticKeys, bool, error) {
 func (r *RemoteKeySet) refetchForMiss(ctx context.Context, kid string) (staticKeys, bool, error) {
 	return r.fetchOnceDue(ctx, func(now time.Time) bool {
 		_, have := r.keys[kid]
-		return !have && r.claimMissAt(now)
+		return !have && (r.expiredAt(now) || r.claimMissAt(now))
 	})
 }
 
