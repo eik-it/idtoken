@@ -3,10 +3,7 @@ package idtoken
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -48,47 +45,32 @@ func TestAQueuedLookupDoesNotAnswerAnExpiredKey(t *testing.T) {
 	}
 }
 
-func TestAnExpiryRefreshWaitsForARotationInFlight(t *testing.T) {
-	k1, k2 := newTestKey(t), newTestKey(t)
-	var mu sync.Mutex
-	armed := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		armed = true
-		mu.Unlock()
-		w.Header().Set("Cache-Control", "max-age=600")
-		_ = json.NewEncoder(w).Encode(JWKS{})
-	}))
-	defer srv.Close()
-	r := NewRemoteKeySet(srv.URL, srv.Client())
-	r.keys, r.expires = staticKeys{"k1": k1}, testNow.Add(-time.Second)
-	installed := make(chan struct{})
-	started := false
-	r.now = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		if armed && r.fetching.TryLock() {
-			armed, started = false, true
-			go func() {
-				defer close(installed)
-				r.mu.Lock()
-				r.keys = staticKeys{"k1": k1, "k2": k2}
-				r.mu.Unlock()
-				r.fetching.Unlock()
-			}()
-		}
-		return testNow
-	}
-
-	k, err := r.PublicKey(t.Context(), "k2")
-	mu.Lock()
-	rotationStarted := started
-	mu.Unlock()
-	if !rotationStarted {
-		t.Fatal("the lookup after the expiry refresh never read the clock with the fetch lock free")
-	}
-	<-installed
-	if err != nil || !k.Equal(k2) {
-		t.Fatalf("after an expiry refresh without the kid, with a rotation in flight: %v, want the rotated key", err)
+func TestACacheAnswerAppliesTheStaleRule(t *testing.T) {
+	k2 := newTestKey(t)
+	for _, tc := range []struct {
+		name     string
+		expires  time.Time
+		lastErr  error
+		staleFor time.Duration
+		wantKey  bool
+	}{
+		{"fresh", testNow.Add(time.Minute), ErrKeySet, -1, true},
+		{"expired, no failure since", testNow.Add(-time.Second), nil, -1, true},
+		{"expired, refresh failing, within StaleFor", testNow.Add(-time.Second), ErrKeySet, 0, true},
+		{"expired, refresh failing, StaleFor disabled", testNow.Add(-time.Second), ErrKeySet, -1, false},
+		{"expired, refresh failing, past StaleFor", testNow.Add(-time.Hour), ErrKeySet, time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRemoteKeySet("http://issuer.invalid/jwks", nil)
+			r.now = func() time.Time { return testNow }
+			r.keys, r.expires, r.lastErr, r.StaleFor = staticKeys{"k2": k2}, tc.expires, tc.lastErr, tc.staleFor
+			k, err := r.answerFromCache("k2")
+			if tc.wantKey && (err != nil || !k.Equal(k2)) {
+				t.Fatalf("got %v, want the key", err)
+			}
+			if !tc.wantKey && !errors.Is(err, ErrKeySet) {
+				t.Fatalf("got key %v, err %v, want ErrKeySet", k, err)
+			}
+		})
 	}
 }

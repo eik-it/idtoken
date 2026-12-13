@@ -553,3 +553,39 @@ func TestAQueuedLookupUsesTheKeyTheSlowRefetchInstalled(t *testing.T) {
 		t.Fatalf("fetched %d times, want 2 (initial, then one refetch for k2)", fetches)
 	}
 }
+
+func TestARefetchAnswersFromItsOwnResult(t *testing.T) {
+	old, rotated := newSigner(t, "k1"), newSigner(t, "k2")
+	var mu sync.Mutex
+	fetches := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetches++
+		switch fetches {
+		case 1:
+			w.Header().Set("Cache-Control", "max-age=600")
+			_ = json.NewEncoder(w).Encode(old.jwks())
+		case 2:
+			w.Header().Set("Cache-Control", "max-age=0")
+			_ = json.NewEncoder(w).Encode(rotated.jwks())
+		default:
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	ks := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	ks.StaleFor = -1
+	idtoken.SetClock(ks, func() time.Time { return now })
+	if _, err := ks.PublicKey(t.Context(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.PublicKey(t.Context(), "k2"); err != nil {
+		t.Fatalf("a refetch that found the rotated key, with max-age=0: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetches != 2 {
+		t.Fatalf("fetched %d times, want 2", fetches)
+	}
+}
