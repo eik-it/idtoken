@@ -11,8 +11,8 @@ go get github.com/eik-it/idtoken
 
 ```go
 v, err := idtoken.NewVerifier(idtoken.Config{
-	Issuer:     "https://auth.heldig.org/c/export-fish",
-	Audience:   "export-fish",
+	Issuer:     "https://auth.heldig.org/c/example-app",
+	Audience:   "example-app",
 	UsedTokens: store, // MarkUsed(ctx, jti, expiresAt) (first bool, err error)
 })
 claims, err := v.Verify(ctx, r.URL.Query().Get("id_token"), nonce)
@@ -29,9 +29,9 @@ A database table with a unique `jti` column is enough for `UsedTokens`, as long
 as each row is kept until its `expiresAt`. `MemoryUsedTokens` is correct only
 for an App that runs as one process.
 
-Every failure wraps one of the `Err*` sentinels (test with `errors.Is`), except
-a failure of your own store, which is returned wrapped and is never an
-acceptance.
+Canceling a lookup returns `ctx.Err()` and lets the shared JWKS fetch finish.
+Store failures wrap the store's error. Other failures wrap an `Err*` sentinel
+(test with `errors.Is`).
 
 ## Why not a generic OIDC library
 

@@ -1,7 +1,6 @@
 package idtoken
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -107,8 +106,7 @@ func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, err
 	}
 
 	var c Claims
-	dec := json.NewDecoder(bytes.NewReader(t.payload))
-	if err := dec.Decode(&c); err != nil {
+	if err := json.Unmarshal(t.payload, &c); err != nil {
 		// An aud array, or any claim of the wrong type, lands here: magic-auth
 		// issues exactly one audience, as a string.
 		return Claims{}, fmt.Errorf("%w: claims: %v", ErrMalformed, err)
@@ -129,7 +127,7 @@ func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, err
 	if c.IssuedAtTime().After(now.Add(v.leeway)) {
 		return Claims{}, ErrNotYet
 	}
-	if c.ExpiresAt().Sub(c.IssuedAtTime()) > MaxLifetime {
+	if lifetime := c.ExpiresAt().Sub(c.IssuedAtTime()); lifetime <= 0 || lifetime > MaxLifetime {
 		return Claims{}, ErrLifetime
 	}
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(c.Nonce), []byte(nonce)) != 1 {

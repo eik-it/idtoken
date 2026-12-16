@@ -25,15 +25,14 @@
 // # Usage
 //
 //	v, err := idtoken.NewVerifier(idtoken.Config{
-//		Issuer:     "https://auth.heldig.org/c/export-fish",
-//		Audience:   "export-fish",
+//		Issuer:     "https://auth.heldig.org/c/example-app",
+//		Audience:   "example-app",
 //		UsedTokens: myStore, // e.g. a table with a unique jti column
 //	})
 //	claims, err := v.Verify(ctx, r.URL.Query().Get("id_token"), nonceFromMySession)
 //
-// Every failure wraps one of the Err* sentinels below (test with errors.Is),
-// except a failure of the caller's own UsedTokens store, which is returned
-// wrapped around the store's error and is likewise never an acceptance.
+// Canceling a remote key lookup returns ctx.Err(). Store failures wrap the
+// UsedTokens error. Other failures wrap an Err* sentinel (test with errors.Is).
 package idtoken
 
 import (
@@ -70,7 +69,7 @@ func (c Claims) IssuedAtTime() time.Time { return time.Unix(c.IssuedAt, 0).UTC()
 func (c Claims) ExpiresAt() time.Time { return time.Unix(c.Expiry, 0).UTC() }
 
 // The verification failures. Verify wraps exactly one of them, unless the
-// caller's UsedTokens store failed.
+// remote key lookup was canceled or the caller's UsedTokens store failed.
 var (
 	ErrMalformed  = errors.New("idtoken: malformed token")
 	ErrAlgorithm  = errors.New("idtoken: unsupported algorithm")
@@ -80,7 +79,7 @@ var (
 	ErrAudience   = errors.New("idtoken: wrong audience")
 	ErrExpired    = errors.New("idtoken: token expired")
 	ErrNotYet     = errors.New("idtoken: token issued in the future")
-	ErrLifetime   = errors.New("idtoken: token lifetime exceeds two minutes")
+	ErrLifetime   = errors.New("idtoken: token lifetime must be positive and at most two minutes")
 	ErrNonce      = errors.New("idtoken: wrong nonce")
 	ErrReused     = errors.New("idtoken: token already used")
 	// ErrKeySet: the issuer's JWKS could not be fetched (and no unexpired
