@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,6 +120,26 @@ func TestEachCheckFailsOnItsOwn(t *testing.T) {
 		}, nonce, now, idtoken.ErrAudience},
 		{"expired", func() string { return s.sign(t, validClaims()) }, nonce, now.Add(3 * time.Minute), idtoken.ErrExpired},
 		{"issued in the future", func() string { return s.sign(t, validClaims()) }, nonce, now.Add(-time.Minute), idtoken.ErrNotYet},
+		{"zero lifetime", func() string {
+			c := validClaims()
+			c.Expiry = c.IssuedAt
+			return s.sign(t, c)
+		}, nonce, now, idtoken.ErrLifetime},
+		{"negative lifetime within leeway", func() string {
+			c := validClaims()
+			c.Expiry = c.IssuedAt - 1
+			return s.sign(t, c)
+		}, nonce, now, idtoken.ErrLifetime},
+		{"trailing claims data", func() string {
+			header, _, _ := strings.Cut(s.sign(t, validClaims()), ".")
+			body, err := json.Marshal(validClaims())
+			if err != nil {
+				t.Fatal(err)
+			}
+			enc := base64.RawURLEncoding
+			input := header + "." + enc.EncodeToString(append(body, "{}"...))
+			return input + "." + enc.EncodeToString(ed25519.Sign(s.priv, []byte(input)))
+		}, nonce, now, idtoken.ErrMalformed},
 		{"lifetime over two minutes", func() string {
 			c := validClaims()
 			c.Expiry = now.Add(time.Hour).Unix()
@@ -633,5 +654,34 @@ func TestAThrottledMissStillRefreshesACacheThatExpiredWhileItWaited(t *testing.T
 	defer mu.Unlock()
 	if fetches != 3 {
 		t.Fatalf("fetched %d times, want 3", fetches)
+	}
+}
+
+func TestACanceledMissDoesNotThrottleKeyRotation(t *testing.T) {
+	rotated := newSigner(t, "k2")
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if fetches.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(idtoken.JWKS{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rotated.jwks())
+	}))
+	defer srv.Close()
+	r := idtoken.NewRemoteKeySet(srv.URL, srv.Client())
+	idtoken.SetClock(r, func() time.Time { return now })
+	if _, err := r.PublicKey(t.Context(), "k1"); !errors.Is(err, idtoken.ErrUnknownKey) {
+		t.Fatalf("initial lookup: %v, want ErrUnknownKey", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := r.PublicKey(ctx, "k2"); err != context.Canceled {
+		t.Fatalf("canceled lookup: %v, want context.Canceled", err)
+	}
+	if k, err := r.PublicKey(t.Context(), "k2"); err != nil || !k.Equal(rotated.pub) {
+		t.Fatalf("next lookup: %v, want the rotated key", err)
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("fetched %d times, want 2", fetches.Load())
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,17 +44,16 @@ func StaticKeys(set JWKS) (KeySet, error) {
 	return out, nil
 }
 
-// RemoteKeySet fetches the issuer's JWKS over HTTP and caches it for the
-// server's Cache-Control max-age (ten minutes when absent). A kid it does not
-// hold triggers one refetch (at most every MinRefresh), which is what lets a
-// key rotation reach an App without any change on the App's side.
+// RemoteKeySet caches the issuer's JWKS for its Cache-Control max-age
+// (ten minutes when absent, zero for no-cache or no-store). An unknown
+// kid triggers one refetch at most every MinRefresh to pick up rotations.
 //
-// It never stalls every Verify behind one slow issuer: a fetch is bounded by
-// FetchTimeout, a Verify whose kid is in a fresh cache never waits for a
-// fetch, and after a failed fetch no other is tried for MinRefresh. While a
-// refresh fails, the keys last fetched still answer for StaleFor past their
-// expiry. Every fetch failure wraps ErrKeySet, and an unknown kid answers the
-// last fetch failure, not ErrUnknownKey, until a fetch succeeds.
+// A fetch is shared and bounded by FetchTimeout. Canceling a lookup stops
+// only that caller's wait. A fresh cached key never waits for a fetch.
+//
+// After a failed fetch, retries wait for MinRefresh. Cached keys still
+// answer for StaleFor past expiry. Every fetch failure wraps ErrKeySet,
+// and an unknown kid returns that failure until a fetch succeeds.
 type RemoteKeySet struct {
 	url    string
 	client *http.Client
@@ -71,9 +71,8 @@ type RemoteKeySet struct {
 	// keeps verifying for at most this long during such an outage.
 	StaleFor time.Duration
 
-	fetching sync.Mutex // held for the length of one fetch; serializes fetches
-
-	mu       sync.Mutex // guards the fields below; never held during a fetch
+	mu       sync.Mutex
+	inflight chan struct{}
 	keys     staticKeys
 	expires  time.Time
 	lastMiss time.Time // when an unknown kid last caused a fetch
@@ -85,12 +84,22 @@ type RemoteKeySet struct {
 // client NewRemoteKeySet makes when given none.
 const DefaultFetchTimeout = 10 * time.Second
 
-// NewRemoteKeySet reads keys from jwksURL with client (when nil, a client
-// with a DefaultFetchTimeout timeout; never http.DefaultClient, which has
-// none).
+// NewRemoteKeySet reads keys from jwksURL with client. A nil client uses
+// DefaultFetchTimeout and refuses redirects from HTTPS to HTTP.
 func NewRemoteKeySet(jwksURL string, client *http.Client) *RemoteKeySet {
 	if client == nil {
-		client = &http.Client{Timeout: DefaultFetchTimeout}
+		client = &http.Client{
+			Timeout: DefaultFetchTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme == "http" {
+					return errors.New("refusing a JWKS redirect from https to http")
+				}
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				return nil
+			},
+		}
 	}
 	return &RemoteKeySet{url: jwksURL, client: client, now: time.Now}
 }
@@ -105,6 +114,9 @@ func (r *RemoteKeySet) minRefresh() time.Duration {
 }
 
 func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	k, have, fresh := r.cached(kid)
 	if fresh && have {
 		return k, nil
@@ -121,6 +133,9 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 	}
 	keys, fetched, err := r.refresh(ctx)
 	if err != nil {
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
 		if k, ok := r.stale(kid); ok {
 			return k, nil
 		}
@@ -133,13 +148,23 @@ func (r *RemoteKeySet) PublicKey(ctx context.Context, kid string) (ed25519.Publi
 	} else if k, err := r.answerFromCache(kid); err == nil {
 		return k, nil
 	}
-	r.awaitFetch()
+	r.mu.Lock()
+	done := r.inflight
+	r.mu.Unlock()
+	if done != nil {
+		if err := waitForFetch(ctx, done); err != nil {
+			return nil, err
+		}
+	}
 	return r.answerFromCache(kid)
 }
 
-func (r *RemoteKeySet) awaitFetch() {
-	r.fetching.Lock()
-	defer r.fetching.Unlock()
+func waitForFetch(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }
 
 func (r *RemoteKeySet) answerFromCache(kid string) (ed25519.PublicKey, error) {
@@ -205,13 +230,22 @@ func (r *RemoteKeySet) claimMissAt(now time.Time) bool {
 	return true
 }
 
-func (r *RemoteKeySet) fetchOnceDue(ctx context.Context, due func(now time.Time) bool) (keys staticKeys, fetched bool, err error) {
-	r.fetching.Lock()
-	defer r.fetching.Unlock()
-
+func (r *RemoteKeySet) fetchOnceDue(ctx context.Context, due func(time.Time) bool) (staticKeys, bool, error) {
 	r.mu.Lock()
+	for r.inflight != nil {
+		done := r.inflight
+		r.mu.Unlock()
+		if err := waitForFetch(ctx, done); err != nil {
+			return nil, false, err
+		}
+		r.mu.Lock()
+	}
+
 	now := r.now()
 	switch {
+	case ctx.Err() != nil:
+		r.mu.Unlock()
+		return nil, false, ctx.Err()
 	case !due(now):
 		r.mu.Unlock()
 		return nil, false, nil
@@ -220,19 +254,31 @@ func (r *RemoteKeySet) fetchOnceDue(ctx context.Context, due func(now time.Time)
 		r.mu.Unlock()
 		return nil, false, err
 	}
+	done := make(chan struct{})
+	r.inflight = done
 	r.mu.Unlock()
 
-	keys, ttl, err := r.fetch(ctx)
+	var keys staticKeys
+	var err error
+	go func() {
+		var ttl time.Duration
+		keys, ttl, err = r.fetch(context.WithoutCancel(ctx))
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now = r.now()
-	if err != nil {
-		r.lastErr, r.retryAt = err, now.Add(r.minRefresh())
-		return nil, true, err
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		now := r.now()
+		if err != nil {
+			r.lastErr, r.retryAt = err, now.Add(r.minRefresh())
+		} else {
+			r.keys, r.expires, r.lastErr, r.retryAt = keys, now.Add(ttl), nil, time.Time{}
+		}
+		r.inflight = nil
+		close(done)
+	}()
+	if err := waitForFetch(ctx, done); err != nil {
+		return nil, false, err
 	}
-	r.keys, r.expires, r.lastErr, r.retryAt = keys, now.Add(ttl), nil, time.Time{}
-	return keys, true, nil
+	return keys, true, err
 }
 
 func (r *RemoteKeySet) fetch(ctx context.Context) (staticKeys, time.Duration, error) {
@@ -269,17 +315,21 @@ func (r *RemoteKeySet) fetch(ctx context.Context) (staticKeys, time.Duration, er
 			keys[k.Kid] = pub
 		}
 	}
-	return keys, maxAge(resp.Header.Get("Cache-Control")), nil
+	return keys, maxAge(strings.Join(resp.Header.Values("Cache-Control"), ",")), nil
 }
 
 func maxAge(cacheControl string) time.Duration {
+	ttl := 10 * time.Minute
 	for _, directive := range strings.Split(cacheControl, ",") {
 		name, value, ok := strings.Cut(strings.TrimSpace(directive), "=")
+		if strings.EqualFold(name, "no-store") || strings.EqualFold(name, "no-cache") {
+			return 0
+		}
 		if ok && strings.EqualFold(name, "max-age") {
 			if s, err := strconv.Atoi(value); err == nil && s >= 0 && s <= 86400 {
-				return time.Duration(s) * time.Second
+				ttl = time.Duration(s) * time.Second
 			}
 		}
 	}
-	return 10 * time.Minute
+	return ttl
 }

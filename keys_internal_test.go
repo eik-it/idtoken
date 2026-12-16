@@ -1,10 +1,15 @@
 package idtoken
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -29,7 +34,7 @@ func TestAQueuedLookupDoesNotAnswerAnExpiredKey(t *testing.T) {
 	var once sync.Once
 	r.now = func() time.Time { once.Do(func() { close(missed) }); return testNow }
 
-	r.fetching.Lock()
+	r.inflight = make(chan struct{})
 	result := make(chan error, 1)
 	go func() { _, err := r.PublicKey(t.Context(), "k2"); result <- err }()
 	<-missed
@@ -37,8 +42,9 @@ func TestAQueuedLookupDoesNotAnswerAnExpiredKey(t *testing.T) {
 	r.keys = staticKeys{"k1": k1, "k2": k2}
 	r.expires = testNow.Add(-time.Second)
 	r.lastErr, r.retryAt = ErrKeySet, testNow.Add(time.Minute)
+	close(r.inflight)
+	r.inflight = nil
 	r.mu.Unlock()
-	r.fetching.Unlock()
 
 	if err := <-result; !errors.Is(err, ErrKeySet) {
 		t.Fatalf("a queued lookup of a key that expired while it waited: %v, want ErrKeySet", err)
@@ -70,6 +76,127 @@ func TestACacheAnswerAppliesTheStaleRule(t *testing.T) {
 			}
 			if !tc.wantKey && !errors.Is(err, ErrKeySet) {
 				t.Fatalf("got key %v, err %v, want ErrKeySet", k, err)
+			}
+		})
+	}
+}
+
+func TestCancelingAKeyLookupLeavesTheSharedFetchRunning(t *testing.T) {
+	for _, canceled := range []string{"initiator", "waiter"} {
+		t.Run(canceled, func(t *testing.T) {
+			pub := newTestKey(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			var fetches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if fetches.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{PublicJWK(pub, "k1")}})
+			}))
+			defer srv.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			r := NewRemoteKeySet(srv.URL, srv.Client())
+			r.keys, r.expires = staticKeys{"k1": newTestKey(t)}, testNow
+			r.now = func() time.Time { return testNow }
+
+			lookup := func(ctx context.Context) <-chan error {
+				result := make(chan error, 1)
+				go func() {
+					key, err := r.PublicKey(ctx, "k1")
+					if err == nil && !key.Equal(pub) {
+						err = errors.New("got the stale key")
+					}
+					result <- err
+				}()
+				return result
+			}
+			a, cancelA := context.WithCancel(t.Context())
+			defer cancelA()
+			b, cancelB := context.WithCancel(t.Context())
+			defer cancelB()
+			first := lookup(a)
+			<-started
+			queued := make(chan struct{})
+			signal := sync.OnceFunc(func() { close(queued) })
+			r.mu.Lock()
+			r.now = func() time.Time { signal(); return testNow }
+			r.mu.Unlock()
+			second := lookup(b)
+			<-queued
+
+			leaving, remaining, cancel := first, second, cancelA
+			if canceled == "waiter" {
+				leaving, remaining, cancel = second, first, cancelB
+			}
+			cancel()
+			select {
+			case err := <-leaving:
+				if err != context.Canceled {
+					t.Fatalf("canceled lookup: %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("canceled lookup still waiting for the issuer")
+			}
+			unblock()
+			if err := <-remaining; err != nil {
+				t.Fatalf("remaining lookup: %v", err)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if fetches.Load() != 1 || r.lastErr != nil || !r.retryAt.IsZero() || !r.lastMiss.IsZero() {
+				t.Fatalf("fetches=%d, lastErr=%v, retryAt=%v, lastMiss=%v", fetches.Load(), r.lastErr, r.retryAt, r.lastMiss)
+			}
+		})
+	}
+}
+
+func TestTheDefaultClientRefusesADowngrade(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		t.Error("followed a redirect to plain http")
+	}))
+	defer plain.Close()
+	var reachedHTTPS atomic.Bool
+	issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/" {
+			http.Redirect(w, req, "/keys", http.StatusFound)
+			return
+		}
+		reachedHTTPS.Store(true)
+		http.Redirect(w, req, plain.URL, http.StatusFound)
+	}))
+	defer issuer.Close()
+	r := NewRemoteKeySet(issuer.URL, nil)
+	r.client.Transport = issuer.Client().Transport
+	if _, err := r.PublicKey(t.Context(), "k1"); !errors.Is(err, ErrKeySet) {
+		t.Fatalf("downgrade: %v, want ErrKeySet", err)
+	}
+	if !reachedHTTPS.Load() {
+		t.Fatal("did not follow the https redirect")
+	}
+}
+
+func TestCacheDirectivesOverrideMaxAge(t *testing.T) {
+	for _, directive := range []string{"no-store", "No-Cache"} {
+		t.Run(directive, func(t *testing.T) {
+			pub := newTestKey(t)
+			var fetches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				fetches.Add(1)
+				w.Header().Add("Cache-Control", "public, max-age=600")
+				w.Header().Add("Cache-Control", directive)
+				_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{PublicJWK(pub, "k1")}})
+			}))
+			defer srv.Close()
+			r := NewRemoteKeySet(srv.URL, srv.Client())
+			for range 2 {
+				if _, err := r.PublicKey(t.Context(), "k1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if fetches.Load() != 2 {
+				t.Fatalf("fetched %d times, want 2", fetches.Load())
 			}
 		})
 	}
