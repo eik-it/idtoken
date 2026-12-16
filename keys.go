@@ -223,7 +223,7 @@ func (r *RemoteKeySet) expiredAt(now time.Time) bool {
 }
 
 func (r *RemoteKeySet) claimMissAt(now time.Time) bool {
-	if !r.lastMiss.IsZero() && now.Sub(r.lastMiss) < r.minRefresh() {
+	if now.Before(r.retryAt) || (!r.lastMiss.IsZero() && now.Sub(r.lastMiss) < r.minRefresh()) {
 		return false
 	}
 	r.lastMiss = now

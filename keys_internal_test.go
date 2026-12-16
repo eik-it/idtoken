@@ -81,9 +81,27 @@ func TestACacheAnswerAppliesTheStaleRule(t *testing.T) {
 	}
 }
 
+type waitingContext struct {
+	context.Context
+	signal func()
+}
+
+func (c waitingContext) Done() <-chan struct{} {
+	c.signal()
+	return c.Context.Done()
+}
+
 func TestCancelingAKeyLookupLeavesTheSharedFetchRunning(t *testing.T) {
-	for _, canceled := range []string{"initiator", "waiter"} {
-		t.Run(canceled, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelWaiter bool
+		miss         bool
+	}{
+		{"initiator", false, false},
+		{"waiter", true, false},
+		{"initiator on a miss", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			pub := newTestKey(t)
 			started, release := make(chan struct{}), make(chan struct{})
 			var fetches atomic.Int32
@@ -99,6 +117,11 @@ func TestCancelingAKeyLookupLeavesTheSharedFetchRunning(t *testing.T) {
 			defer unblock()
 			r := NewRemoteKeySet(srv.URL, srv.Client())
 			r.keys, r.expires = staticKeys{"k1": newTestKey(t)}, testNow
+			var wantMiss time.Time
+			if tc.miss {
+				r.keys, r.expires = staticKeys{}, testNow.Add(time.Minute)
+				wantMiss = testNow
+			}
 			r.now = func() time.Time { return testNow }
 
 			lookup := func(ctx context.Context) <-chan error {
@@ -119,15 +142,15 @@ func TestCancelingAKeyLookupLeavesTheSharedFetchRunning(t *testing.T) {
 			first := lookup(a)
 			<-started
 			queued := make(chan struct{})
-			signal := sync.OnceFunc(func() { close(queued) })
-			r.mu.Lock()
-			r.now = func() time.Time { signal(); return testNow }
-			r.mu.Unlock()
-			second := lookup(b)
-			<-queued
+			second := lookup(waitingContext{b, sync.OnceFunc(func() { close(queued) })})
+			select {
+			case <-queued:
+			case <-time.After(2 * time.Second):
+				t.Fatal("second lookup never started waiting on its context")
+			}
 
 			leaving, remaining, cancel := first, second, cancelA
-			if canceled == "waiter" {
+			if tc.cancelWaiter {
 				leaving, remaining, cancel = second, first, cancelB
 			}
 			cancel()
@@ -145,7 +168,7 @@ func TestCancelingAKeyLookupLeavesTheSharedFetchRunning(t *testing.T) {
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			if fetches.Load() != 1 || r.lastErr != nil || !r.retryAt.IsZero() || !r.lastMiss.IsZero() {
+			if fetches.Load() != 1 || r.lastErr != nil || !r.retryAt.IsZero() || r.lastMiss != wantMiss {
 				t.Fatalf("fetches=%d, lastErr=%v, retryAt=%v, lastMiss=%v", fetches.Load(), r.lastErr, r.retryAt, r.lastMiss)
 			}
 		})
@@ -199,5 +222,27 @@ func TestCacheDirectivesOverrideMaxAge(t *testing.T) {
 				t.Fatalf("fetched %d times, want 2", fetches.Load())
 			}
 		})
+	}
+}
+
+func TestAMissDuringBackoffDoesNotDelayRecovery(t *testing.T) {
+	pub := newTestKey(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{PublicJWK(pub, "k2")}})
+	}))
+	defer srv.Close()
+	r := NewRemoteKeySet(srv.URL, srv.Client())
+	r.MinRefresh = 10 * time.Second
+	r.keys, r.expires = staticKeys{}, testNow.Add(time.Minute)
+	r.lastMiss = testNow
+	r.lastErr, r.retryAt = ErrKeySet, testNow.Add(15*time.Second)
+	now := testNow.Add(11 * time.Second)
+	r.now = func() time.Time { return now }
+	if _, err := r.PublicKey(t.Context(), "k2"); !errors.Is(err, ErrKeySet) {
+		t.Fatalf("during backoff: %v, want ErrKeySet", err)
+	}
+	now = r.retryAt
+	if key, err := r.PublicKey(t.Context(), "k2"); err != nil || !key.Equal(pub) {
+		t.Fatalf("at retry time: %v, want the rotated key", err)
 	}
 }
