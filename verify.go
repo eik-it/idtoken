@@ -35,7 +35,8 @@ type Config struct {
 	// Issuer + "/.well-known/jwks.json".
 	JWKSURL string
 	// HTTPClient fetches the JWKS. Default: a client with a
-	// DefaultFetchTimeout timeout. Each fetch is bounded by that timeout too.
+	// DefaultFetchTimeout timeout that refuses redirects from HTTPS to HTTP.
+	// Each fetch is bounded by that timeout too.
 	HTTPClient *http.Client
 	// Now is the clock. Default: time.Now.
 	Now func() time.Time
