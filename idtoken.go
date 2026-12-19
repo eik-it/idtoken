@@ -68,20 +68,25 @@ func (c Claims) IssuedAtTime() time.Time { return time.Unix(c.IssuedAt, 0).UTC()
 // ExpiresAt is exp as a time.
 func (c Claims) ExpiresAt() time.Time { return time.Unix(c.Expiry, 0).UTC() }
 
+// ErrRefused matches every verdict on the token itself, the Err* failures
+// below except ErrKeySet: errors.Is(err, ErrRefused) tells a refused token
+// from a failure to check it.
+var ErrRefused = errors.New("idtoken: token refused")
+
 // The verification failures. Verify wraps exactly one of them, unless the
 // remote key lookup was canceled or the caller's UsedTokens store failed.
 var (
-	ErrMalformed  = errors.New("idtoken: malformed token")
-	ErrAlgorithm  = errors.New("idtoken: unsupported algorithm")
-	ErrUnknownKey = errors.New("idtoken: unknown key ID")
-	ErrSignature  = errors.New("idtoken: invalid signature")
-	ErrIssuer     = errors.New("idtoken: wrong issuer")
-	ErrAudience   = errors.New("idtoken: wrong audience")
-	ErrExpired    = errors.New("idtoken: token expired")
-	ErrNotYet     = errors.New("idtoken: token issued in the future")
-	ErrLifetime   = errors.New("idtoken: token lifetime must be positive and at most two minutes")
-	ErrNonce      = errors.New("idtoken: wrong nonce")
-	ErrReused     = errors.New("idtoken: token already used")
+	ErrMalformed  error = refusal("idtoken: malformed token")
+	ErrAlgorithm  error = refusal("idtoken: unsupported algorithm")
+	ErrUnknownKey error = refusal("idtoken: unknown key ID")
+	ErrSignature  error = refusal("idtoken: invalid signature")
+	ErrIssuer     error = refusal("idtoken: wrong issuer")
+	ErrAudience   error = refusal("idtoken: wrong audience")
+	ErrExpired    error = refusal("idtoken: token expired")
+	ErrNotYet     error = refusal("idtoken: token issued in the future")
+	ErrLifetime   error = refusal("idtoken: token lifetime must be positive and at most two minutes")
+	ErrNonce      error = refusal("idtoken: wrong nonce")
+	ErrReused     error = refusal("idtoken: token already used")
 	// ErrKeySet: the issuer's JWKS could not be fetched (and no unexpired
 	// or stale-but-allowed key answers for the kid). Not a verdict on the
 	// token: retry later.
@@ -126,3 +131,9 @@ func (k JWK) PublicKey() (ed25519.PublicKey, error) {
 func Sign(priv ed25519.PrivateKey, kid string, c Claims) (string, error) {
 	return signJWS(priv, header{Alg: Algorithm, Kid: kid, Typ: "JWT"}, c)
 }
+
+type refusal string
+
+func (r refusal) Error() string { return string(r) }
+
+func (refusal) Is(target error) bool { return target == ErrRefused }

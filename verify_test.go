@@ -159,8 +159,8 @@ func TestEachCheckFailsOnItsOwn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := verifier(t, s.jwks(), issuer, audience, tc.at).Verify(t.Context(), tc.token(), tc.nonce)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("err = %v, want %v", err, tc.want)
+			if !errors.Is(err, tc.want) || !errors.Is(err, idtoken.ErrRefused) {
+				t.Fatalf("err = %v, want %v as ErrRefused", err, tc.want)
 			}
 		})
 	}
@@ -184,8 +184,8 @@ func TestAReusedTokenIsRefused(t *testing.T) {
 	if _, err := v.Verify(t.Context(), tok, nonce); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Verify(t.Context(), tok, nonce); !errors.Is(err, idtoken.ErrReused) {
-		t.Fatalf("second use: err = %v, want ErrReused", err)
+	if _, err := v.Verify(t.Context(), tok, nonce); !errors.Is(err, idtoken.ErrReused) || !errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("second use: err = %v, want ErrReused as ErrRefused", err)
 	}
 }
 
@@ -232,8 +232,12 @@ func TestAStoreFailureIsNotAnAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); err == nil {
+	_, err = v.Verify(t.Context(), s.sign(t, validClaims()), nonce)
+	if err == nil {
 		t.Fatal("a token was accepted while the used-token store failed")
+	}
+	if errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("err = %v, a store failure is not a refusal", err)
 	}
 }
 
@@ -311,8 +315,8 @@ func TestAnUnavailableKeySetIsErrKeySet(t *testing.T) {
 	}))
 	defer srv.Close()
 	v := remoteVerifier(t, idtoken.NewRemoteKeySet(srv.URL, srv.Client()))
-	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); !errors.Is(err, idtoken.ErrKeySet) {
-		t.Fatalf("err = %v, want ErrKeySet", err)
+	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); !errors.Is(err, idtoken.ErrKeySet) || errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("err = %v, want ErrKeySet and no refusal", err)
 	}
 }
 
