@@ -31,9 +31,10 @@ for an App that runs as one process.
 
 Canceling a lookup returns `ctx.Err()` and lets the shared JWKS fetch finish.
 Store failures wrap the store's error. Other failures wrap an `Err*` sentinel
-(test with `errors.Is`). Every one of them except `ErrKeySet` is a verdict on
-the token and also matches `ErrRefused`, so a callback needs one check to tell
-a refused token from a sign-in it could not check:
+(test with `errors.Is`). An error from `Verify` that is a verdict on the token
+also matches `ErrRefused`; a key set or store failure, or a canceled lookup,
+never does, whatever its error wraps. So a callback needs one check to tell a
+refused token from a sign-in it could not check:
 
 ```go
 claims, err := v.Verify(ctx, token, nonce)

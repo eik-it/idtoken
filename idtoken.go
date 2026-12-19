@@ -32,7 +32,8 @@
 //	claims, err := v.Verify(ctx, r.URL.Query().Get("id_token"), nonceFromMySession)
 //
 // Canceling a remote key lookup returns ctx.Err(). Store failures wrap the
-// UsedTokens error. Other failures wrap an Err* sentinel (test with errors.Is).
+// UsedTokens error. Other failures wrap an Err* sentinel (test with errors.Is),
+// and those that are a verdict on the token also match ErrRefused.
 package idtoken
 
 import (
@@ -68,25 +69,26 @@ func (c Claims) IssuedAtTime() time.Time { return time.Unix(c.IssuedAt, 0).UTC()
 // ExpiresAt is exp as a time.
 func (c Claims) ExpiresAt() time.Time { return time.Unix(c.Expiry, 0).UTC() }
 
-// ErrRefused matches every verdict on the token itself, the Err* failures
-// below except ErrKeySet: errors.Is(err, ErrRefused) tells a refused token
-// from a failure to check it.
+// ErrRefused matches an error from Verify that is a verdict on the token: one
+// of the Err* failures below other than ErrKeySet, found by Verify's own checks
+// or answered as ErrUnknownKey by the KeySet. It never matches a key set or
+// UsedTokens failure, or a canceled lookup, whatever their errors wrap.
 var ErrRefused = errors.New("idtoken: token refused")
 
 // The verification failures. Verify wraps exactly one of them, unless the
 // remote key lookup was canceled or the caller's UsedTokens store failed.
 var (
-	ErrMalformed  error = refusal("idtoken: malformed token")
-	ErrAlgorithm  error = refusal("idtoken: unsupported algorithm")
-	ErrUnknownKey error = refusal("idtoken: unknown key ID")
-	ErrSignature  error = refusal("idtoken: invalid signature")
-	ErrIssuer     error = refusal("idtoken: wrong issuer")
-	ErrAudience   error = refusal("idtoken: wrong audience")
-	ErrExpired    error = refusal("idtoken: token expired")
-	ErrNotYet     error = refusal("idtoken: token issued in the future")
-	ErrLifetime   error = refusal("idtoken: token lifetime must be positive and at most two minutes")
-	ErrNonce      error = refusal("idtoken: wrong nonce")
-	ErrReused     error = refusal("idtoken: token already used")
+	ErrMalformed  = errors.New("idtoken: malformed token")
+	ErrAlgorithm  = errors.New("idtoken: unsupported algorithm")
+	ErrUnknownKey = errors.New("idtoken: unknown key ID")
+	ErrSignature  = errors.New("idtoken: invalid signature")
+	ErrIssuer     = errors.New("idtoken: wrong issuer")
+	ErrAudience   = errors.New("idtoken: wrong audience")
+	ErrExpired    = errors.New("idtoken: token expired")
+	ErrNotYet     = errors.New("idtoken: token issued in the future")
+	ErrLifetime   = errors.New("idtoken: token lifetime must be positive and at most two minutes")
+	ErrNonce      = errors.New("idtoken: wrong nonce")
+	ErrReused     = errors.New("idtoken: token already used")
 	// ErrKeySet: the issuer's JWKS could not be fetched (and no unexpired
 	// or stale-but-allowed key answers for the kid). Not a verdict on the
 	// token: retry later.
@@ -131,9 +133,3 @@ func (k JWK) PublicKey() (ed25519.PublicKey, error) {
 func Sign(priv ed25519.PrivateKey, kid string, c Claims) (string, error) {
 	return signJWS(priv, header{Alg: Algorithm, Kid: kid, Typ: "JWT"}, c)
 }
-
-type refusal string
-
-func (r refusal) Error() string { return string(r) }
-
-func (refusal) Is(target error) bool { return target == ErrRefused }

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,6 +239,51 @@ func TestAStoreFailureIsNotAnAcceptance(t *testing.T) {
 	}
 	if errors.Is(err, idtoken.ErrRefused) {
 		t.Fatalf("err = %v, a store failure is not a refusal", err)
+	}
+}
+
+type keySetFunc func(context.Context, string) (ed25519.PublicKey, error)
+
+func (f keySetFunc) PublicKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+	return f(ctx, kid)
+}
+
+type storeFunc func() error
+
+func (f storeFunc) MarkUsed(context.Context, string, time.Time) (bool, error) {
+	return false, f()
+}
+
+// A key set or store failure is never a refusal, even when its error wraps a
+// verdict sentinel, such as a key set whose configured JWK does not decode.
+func TestAFailureToCheckIsNotARefusal(t *testing.T) {
+	s := newSigner(t, "k1")
+	set, _ := idtoken.StaticKeys(s.jwks())
+	database := errors.New("database down")
+	for _, tc := range []struct {
+		name  string
+		keys  idtoken.KeySet
+		store idtoken.UsedTokenStore
+		want  error
+	}{
+		{"a key set whose JWK does not decode", keySetFunc(func(context.Context, string) (ed25519.PublicKey, error) {
+			_, err := idtoken.JWK{Kty: "RSA", Kid: "k1"}.PublicKey()
+			return nil, fmt.Errorf("%w: %w", idtoken.ErrKeySet, err)
+		}), &idtoken.MemoryUsedTokens{}, idtoken.ErrKeySet},
+		{"a store whose error wraps a verdict", set, storeFunc(func() error {
+			return errors.Join(database, idtoken.ErrExpired)
+		}), database},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := idtoken.NewVerifier(idtoken.Config{Issuer: issuer, Audience: audience, Keys: tc.keys, UsedTokens: tc.store, Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = v.Verify(t.Context(), s.sign(t, validClaims()), nonce)
+			if !errors.Is(err, tc.want) || errors.Is(err, idtoken.ErrRefused) {
+				t.Fatalf("err = %v, want %v and no refusal", err, tc.want)
+			}
+		})
 	}
 }
 
