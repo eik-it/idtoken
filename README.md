@@ -31,7 +31,21 @@ for an App that runs as one process.
 
 Canceling a lookup returns `ctx.Err()` and lets the shared JWKS fetch finish.
 Store failures wrap the store's error. Other failures wrap an `Err*` sentinel
-(test with `errors.Is`).
+(test with `errors.Is`). An error from `Verify` that is a verdict on the token
+also matches `ErrRefused`; a key set or store failure, or a canceled lookup,
+does not, even when its error wraps another `Err*` sentinel (only an error
+that already carries an earlier `ErrRefused` keeps it). So a callback needs one check to tell a
+refused token from a sign-in it could not check:
+
+```go
+claims, err := v.Verify(ctx, token, nonce)
+switch {
+case errors.Is(err, idtoken.ErrRefused):
+	// the token is invalid, expired, for another App or already used
+case err != nil:
+	// ErrKeySet, a store failure or ctx.Err(): try again later
+}
+```
 
 ## Why not a generic OIDC library
 

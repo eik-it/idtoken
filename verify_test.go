@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,8 +160,8 @@ func TestEachCheckFailsOnItsOwn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := verifier(t, s.jwks(), issuer, audience, tc.at).Verify(t.Context(), tc.token(), tc.nonce)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("err = %v, want %v", err, tc.want)
+			if !errors.Is(err, tc.want) || !errors.Is(err, idtoken.ErrRefused) {
+				t.Fatalf("err = %v, want %v as ErrRefused", err, tc.want)
 			}
 		})
 	}
@@ -184,8 +185,8 @@ func TestAReusedTokenIsRefused(t *testing.T) {
 	if _, err := v.Verify(t.Context(), tok, nonce); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Verify(t.Context(), tok, nonce); !errors.Is(err, idtoken.ErrReused) {
-		t.Fatalf("second use: err = %v, want ErrReused", err)
+	if _, err := v.Verify(t.Context(), tok, nonce); !errors.Is(err, idtoken.ErrReused) || !errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("second use: err = %v, want ErrReused as ErrRefused", err)
 	}
 }
 
@@ -232,8 +233,55 @@ func TestAStoreFailureIsNotAnAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); err == nil {
+	_, err = v.Verify(t.Context(), s.sign(t, validClaims()), nonce)
+	if err == nil {
 		t.Fatal("a token was accepted while the used-token store failed")
+	}
+	if errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("err = %v, a store failure is not a refusal", err)
+	}
+}
+
+type keySetFunc func(context.Context, string) (ed25519.PublicKey, error)
+
+func (f keySetFunc) PublicKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+	return f(ctx, kid)
+}
+
+type storeFunc func() error
+
+func (f storeFunc) MarkUsed(context.Context, string, time.Time) (bool, error) {
+	return false, f()
+}
+
+func TestAFailureToCheckIsNotARefusal(t *testing.T) {
+	s := newSigner(t, "k1")
+	set, _ := idtoken.StaticKeys(s.jwks())
+	database := errors.New("database down")
+	for _, tc := range []struct {
+		name  string
+		keys  idtoken.KeySet
+		store idtoken.UsedTokenStore
+		want  error
+	}{
+		{"a key set whose JWK does not decode", keySetFunc(func(context.Context, string) (ed25519.PublicKey, error) {
+			_, err := idtoken.JWK{Kty: "RSA", Kid: "k1"}.PublicKey()
+			return nil, fmt.Errorf("%w: %w", idtoken.ErrKeySet, err)
+		}), &idtoken.MemoryUsedTokens{}, idtoken.ErrKeySet},
+		{"a store whose error wraps a verdict", set, storeFunc(func() error {
+			return errors.Join(database, idtoken.ErrExpired)
+		}), database},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := idtoken.NewVerifier(idtoken.Config{Issuer: issuer, Audience: audience, Keys: tc.keys, UsedTokens: tc.store, Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = v.Verify(t.Context(), s.sign(t, validClaims()), nonce)
+			if !errors.Is(err, tc.want) || errors.Is(err, idtoken.ErrRefused) {
+				t.Fatalf("err = %v, want %v and no refusal", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -311,8 +359,8 @@ func TestAnUnavailableKeySetIsErrKeySet(t *testing.T) {
 	}))
 	defer srv.Close()
 	v := remoteVerifier(t, idtoken.NewRemoteKeySet(srv.URL, srv.Client()))
-	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); !errors.Is(err, idtoken.ErrKeySet) {
-		t.Fatalf("err = %v, want ErrKeySet", err)
+	if _, err := v.Verify(t.Context(), s.sign(t, validClaims()), nonce); !errors.Is(err, idtoken.ErrKeySet) || errors.Is(err, idtoken.ErrRefused) {
+		t.Fatalf("err = %v, want ErrKeySet and no refusal", err)
 	}
 }
 

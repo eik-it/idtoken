@@ -88,6 +88,17 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 // the token is spent (UsedTokens.MarkUsed) only after all of them pass, so a
 // forged or misdirected token can never use up a real one's jti.
 func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, error) {
+	c, err := v.verify(ctx, token, nonce)
+	if failed, ok := err.(unchecked); ok {
+		return Claims{}, failed.err
+	}
+	if err != nil {
+		return Claims{}, refusal{err}
+	}
+	return c, nil
+}
+
+func (v *Verifier) verify(ctx context.Context, token, nonce string) (Claims, error) {
 	t, err := parseJWS(token)
 	if err != nil {
 		return Claims{}, err
@@ -99,6 +110,9 @@ func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, err
 		return Claims{}, fmt.Errorf("%w: no kid", ErrUnknownKey)
 	}
 	pub, err := v.keys.PublicKey(ctx, t.header.Kid)
+	if err != nil && (!errors.Is(err, ErrUnknownKey) || errors.Is(err, ErrKeySet)) {
+		return Claims{}, unchecked{err}
+	}
 	if err != nil {
 		return Claims{}, err
 	}
@@ -136,10 +150,22 @@ func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, err
 	}
 	first, err := v.used.MarkUsed(ctx, c.ID, c.ExpiresAt().Add(v.leeway))
 	if err != nil {
-		return Claims{}, fmt.Errorf("idtoken: recording the token as used: %w", err)
+		return Claims{}, unchecked{fmt.Errorf("idtoken: recording the token as used: %w", err)}
 	}
 	if !first {
 		return Claims{}, ErrReused
 	}
 	return c, nil
 }
+
+type refusal struct{ err error }
+
+func (r refusal) Error() string { return r.err.Error() }
+
+func (r refusal) Unwrap() error { return r.err }
+
+func (refusal) Is(target error) bool { return target == ErrRefused }
+
+type unchecked struct{ err error }
+
+func (u unchecked) Error() string { return u.err.Error() }

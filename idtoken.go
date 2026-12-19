@@ -32,7 +32,8 @@
 //	claims, err := v.Verify(ctx, r.URL.Query().Get("id_token"), nonceFromMySession)
 //
 // Canceling a remote key lookup returns ctx.Err(). Store failures wrap the
-// UsedTokens error. Other failures wrap an Err* sentinel (test with errors.Is).
+// UsedTokens error. Other failures wrap an Err* sentinel (test with errors.Is),
+// and those that are a verdict on the token also match ErrRefused.
 package idtoken
 
 import (
@@ -67,6 +68,13 @@ func (c Claims) IssuedAtTime() time.Time { return time.Unix(c.IssuedAt, 0).UTC()
 
 // ExpiresAt is exp as a time.
 func (c Claims) ExpiresAt() time.Time { return time.Unix(c.Expiry, 0).UTC() }
+
+// ErrRefused matches an error from Verify that is a verdict on the token: one
+// of the Err* failures below other than ErrKeySet, found by Verify's own checks
+// or answered as ErrUnknownKey by the KeySet. A key set or UsedTokens failure,
+// or a canceled lookup, matches it only if its own error already wraps
+// ErrRefused, so such an error must not carry an earlier Verify refusal.
+var ErrRefused = errors.New("idtoken: token refused")
 
 // The verification failures. Verify wraps exactly one of them, unless the
 // remote key lookup was canceled or the caller's UsedTokens store failed.
