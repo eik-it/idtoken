@@ -89,11 +89,10 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 // forged or misdirected token can never use up a real one's jti.
 func (v *Verifier) Verify(ctx context.Context, token, nonce string) (Claims, error) {
 	c, err := v.verify(ctx, token, nonce)
-	var failed unchecked
-	switch {
-	case errors.As(err, &failed):
+	if failed, ok := err.(unchecked); ok {
 		return Claims{}, failed.err
-	case err != nil:
+	}
+	if err != nil {
 		return Claims{}, refusal{err}
 	}
 	return c, nil

@@ -254,8 +254,6 @@ func (f storeFunc) MarkUsed(context.Context, string, time.Time) (bool, error) {
 	return false, f()
 }
 
-// A key set or store failure is never a refusal, even when its error wraps a
-// verdict sentinel, such as a key set whose configured JWK does not decode.
 func TestAFailureToCheckIsNotARefusal(t *testing.T) {
 	s := newSigner(t, "k1")
 	set, _ := idtoken.StaticKeys(s.jwks())

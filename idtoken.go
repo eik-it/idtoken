@@ -71,8 +71,9 @@ func (c Claims) ExpiresAt() time.Time { return time.Unix(c.Expiry, 0).UTC() }
 
 // ErrRefused matches an error from Verify that is a verdict on the token: one
 // of the Err* failures below other than ErrKeySet, found by Verify's own checks
-// or answered as ErrUnknownKey by the KeySet. It never matches a key set or
-// UsedTokens failure, or a canceled lookup, whatever their errors wrap.
+// or answered as ErrUnknownKey by the KeySet. A key set or UsedTokens failure,
+// or a canceled lookup, matches it only if its own error already wraps
+// ErrRefused, so such an error must not carry an earlier Verify refusal.
 var ErrRefused = errors.New("idtoken: token refused")
 
 // The verification failures. Verify wraps exactly one of them, unless the
