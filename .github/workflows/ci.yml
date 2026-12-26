@@ -5,20 +5,58 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, eik-it]
+    timeout-minutes: 15
     strategy:
       matrix:
         go: ['1.24', 'stable']
+    env:
+      # Pinned nixpkgs revisions: nixos-25.11 carries Go 1.24 (removed
+      # from unstable), and the unstable pin carries current stable Go.
+      NIXPKGS_1_24: github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41
+      NIXPKGS_STABLE: github:NixOS/nixpkgs/c6886d43ba48ee635b6fdd0959ce725b4d72efd2
+      CGO_ENABLED: '1'
+      CC: gcc
+      GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
         with:
-          go-version: ${{ matrix.go }}
-      - run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - run: go test -race ./...
+          persist-credentials: false
+      - name: Format, vet and test
+        env:
+          GO_MATRIX: ${{ matrix.go }}
+        run: |
+          set -euo pipefail
+          case "$GO_MATRIX" in
+            1.24)
+              nixpkgs="$NIXPKGS_1_24"
+              go_pkg=go_1_24
+              ;;
+            stable)
+              nixpkgs="$NIXPKGS_STABLE"
+              go_pkg=go
+              ;;
+            *)
+              echo "unexpected matrix.go: $GO_MATRIX" >&2
+              exit 1
+              ;;
+          esac
+          nix shell --option eval-cache false "${nixpkgs}#${go_pkg}" "${nixpkgs}#gcc" -c bash -euo pipefail <<'EOF'
+          go version
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            printf "%s\n" "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+          EOF
